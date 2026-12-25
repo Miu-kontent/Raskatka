@@ -1,16 +1,41 @@
 // --- ЗАГРУЗКА И ИНИЦИАЛИЗАЦИЯ ---
 document.addEventListener('DOMContentLoaded', async () => {
+    applySavedTheme();
+    await initializeApp(true);
+    syncScroll();
+
+    document.querySelectorAll('#raskatka-results-table .copy-col-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const col = parseInt(btn.dataset.col, 10);
+            copyColumnRaskatka(col);
+        });
+    });
+
+    document.querySelectorAll('#sbor-results-table .copy-col-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const col = parseInt(btn.dataset.col, 10);
+            copyColumnSbor(col);
+        });
+    });
+});
+
+async function initializeApp(checkVersion) {
     const statusEl = document.getElementById('loader-status');
     const loaderEl = document.getElementById('loader');
-
-    // Применяем сохраненную тему
-    applySavedTheme();
 
     try {
         if (statusEl) statusEl.innerText = "Подключение к базам данных...";
 
-        // Запуск проверок в Python
-        const result = await eel.run_initial_checks()();
+        let result = checkVersion ? await eel.run_initial_checks()() : await eel.connect_google()();
+        const logs = document.getElementById('console-logs');
+        while (result.retry) {
+            statusEl.hidden = true;
+            addLog("⚠️ Не удалось подключиться к Google. Проверьте интернет или включите VPN. Повторим попытку через 3 секунды.");
+            await new Promise(resolve => setTimeout(resolve, 3000));
+            logs.querySelectorAll('.connection-log').forEach(line => line.remove());
+            result = await eel.connect_google()();
+        }
+        statusEl.hidden = false;
 
         if (result.success) {
             if (statusEl) statusEl.innerText = result.message;
@@ -29,29 +54,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         }
     } catch (err) {
+        statusEl.hidden = false;
         console.error("Ошибка при запуске:", err);
         if (statusEl) {
             statusEl.innerText = "Не удалось связаться с Python API";
             statusEl.style.color = "#f75a68";
         }
     }
-
-    syncScroll();
-
-    document.querySelectorAll('#raskatka-results-table .copy-col-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-            const col = parseInt(btn.dataset.col, 10);
-            copyColumnRaskatka(col);
-        });
-    });
-
-    document.querySelectorAll('#sbor-results-table .copy-col-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-            const col = parseInt(btn.dataset.col, 10);
-            copyColumnSbor(col);
-        });
-    });
-});
+}
 
 function applySavedTheme() {
     const savedTheme = localStorage.getItem('theme');
@@ -132,17 +142,17 @@ async function doUpdate() {
 function skipUpdate() {
     const overlay = document.getElementById('version-overlay');
     if (overlay) overlay.classList.add('hidden');
-    const loaderEl = document.getElementById('loader');
-    if (loaderEl) loaderEl.classList.add('hidden');
+    return initializeApp(false);
 }
 
 // --- ЛОГИКА ПРЕЛОАДЕРА И ЛОГОВ ---
 
 eel.expose(addLog);
-function addLog(message) {
+function addLog(message, keepOnRetry = false) {
     const logBox = document.getElementById('console-logs');
     if (logBox) {
         const line = document.createElement('div');
+        if (!keepOnRetry) line.classList.add('connection-log');
         line.textContent = message;
         logBox.appendChild(line);
         logBox.scrollTop = logBox.scrollHeight;
@@ -187,8 +197,7 @@ function switchTab(tabId) {
 
 // --- ОСНОВНАЯ ЛОГИКА Дополнение таблицы ---
 let isSearching = false;
-let cityList = [];
-let regionList = [];
+let searchQueue = [];
 let currentIndex = -1;
 let currentCityFound = false;
 
@@ -206,10 +215,12 @@ async function handleSearchCycle() {
     const btn = document.getElementById('search_btn_main_action');
     
     if (!isSearching) {
-        cityList = document.getElementById('search_cities').value.trim().split('\n').filter(x => x);
-        regionList = document.getElementById('search_regions').value.trim().split('\n');
-        
-        if (cityList.length === 0) {
+        const regions = document.getElementById('search_regions').value.split('\n');
+        searchQueue = document.getElementById('search_cities').value.split('\n')
+            .map((city, i) => ({ city, region: (regions[i] || '').trim() }))
+            .filter(item => item.city.trim());
+
+        if (!searchQueue.length) {
             alert("Введите хотя бы один город");
             return;
         }
@@ -226,17 +237,15 @@ async function handleSearchCycle() {
         startPythonIteration();
     } else {
         if (!currentCityFound) {
-            const city = cityList[currentIndex];
-            const region = regionList[currentIndex] || "";
+            const { city, region } = searchQueue[currentIndex];
             document.getElementById('search_skipped_cities').value += (region ? `${city}, ${region}\n` : `${city}\n`);
         }
 
         currentIndex++;
-        if (currentIndex < cityList.length) {
-            if (currentIndex === cityList.length - 1) {
+        if (currentIndex < searchQueue.length) {
+            if (currentIndex === searchQueue.length - 1) {
                 btn.innerText = "Конец";
             }
-            currentCityFound = false;
             clearOutputFields();
             startPythonIteration();
         } else {
@@ -250,12 +259,20 @@ async function handleSearchCycle() {
 }
 
 function startPythonIteration() {
-    const city = cityList[currentIndex];
-    const region = regionList[currentIndex] || "";
+    currentCityFound = false;
+    const { city, region } = searchQueue[currentIndex];
     const searchType = document.getElementById('search_search_type').value;
     const customText = document.getElementById('search_custom_query').value;
     
-    eel.process_search_iteration(city, region, searchType, customText)();
+    eel.process_search_iteration(city.trim(), region, searchType, customText)();
+}
+
+function checkCityName() {
+    const field = document.getElementById('search_out_city');
+    const expected = searchQueue[currentIndex]?.city;
+    const mismatch = isSearching && field.value !== expected;
+    field.classList.toggle('city-mismatch', mismatch);
+    document.getElementById('city_hint').textContent = mismatch ? `⚠ В списке «${expected}»` : '';
 }
 
 async function captureCurrentData() {
@@ -263,6 +280,7 @@ async function captureCurrentData() {
     if (data) {
         const outCity = document.getElementById('search_out_city');
         outCity.value = data.city || "";
+        checkCityName();
         const outTranslit = document.getElementById('search_out_translit');
         outTranslit.value = data.translit_city || "";
         const outRegion = document.getElementById('search_out_region');
@@ -318,9 +336,19 @@ async function saveDataToTable() {
         comm: document.getElementById('search_out_comm').value
     };
 
-    let result = await eel.save_captured_data(data)();
-    if (result === "success") {
-        currentCityFound = true;
+    const saveButton = document.getElementById('search_btn_save');
+    if (saveButton.disabled) return;
+    const controls = saveButton.form.querySelectorAll('button:enabled, input:enabled');
+    controls.forEach(control => control.disabled = true);
+    try {
+        const result = await eel.save_captured_data(data)();
+        if (result === "success" && data.city === searchQueue[currentIndex].city) {
+            currentCityFound = true;
+        }
+    } catch (error) {
+        updateStatus("❌ Сохранение не подтверждено. Проверьте лист Parser.");
+    } finally {
+        controls.forEach(control => control.disabled = false);
     }
 }
 
@@ -328,7 +356,8 @@ function clearOutputFields() {
     const fields = ['search_out_city', 'search_out_translit', 'search_out_type', 'search_out_region', 'search_out_address', 'search_out_full_address', 'search_out_coords', 'search_out_index', 'search_out_comm'];
     fields.forEach(id => { if(document.getElementById(id)) document.getElementById(id).value = ""; });
 
-    if(document.getElementById('search_out_city')) document.getElementById('search_out_city').classList.remove('warning-input');
+    document.getElementById('search_out_city').classList.remove('warning-input', 'city-mismatch');
+    document.getElementById('city_hint').textContent = '';
     if(document.getElementById('search_out_translit')) document.getElementById('search_out_translit').classList.remove('warning-input');
     if(document.getElementById('search_out_address')) document.getElementById('search_out_address').classList.remove('warning-input');
     if(document.getElementById('search_out_type')) document.getElementById('search_out_type').classList.remove('warning-input');

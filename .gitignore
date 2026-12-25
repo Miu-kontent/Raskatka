@@ -6,3 +6,18 @@ __pycache__/
 utils/geckodriver.exe
 AGENTS.md
 .opencode/
+
+# Локальные тесты и отчёты
+/tests/
+.pytest_cache/
+.coverage
+/htmlcov/
+
+# Временные файлы и локальные инструменты
+*.pyc
+/geckodriver.log
+/utils/geckodriver.log
+/graphify-out/
+/.firefox-profiles/
+Thumbs.db
+Desktop.ini

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <title>Раскатка адресов</title>
     <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=2">
     <link rel="icon" type="image/x-icon" href="ico.ico">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
 </head>
@@ -75,8 +75,8 @@
                         <label>Редактирование найденных данных:</label>
                         <div class="editor-grid">
                             <div>
-                                <label class="editor-label">Город:</label>
-                                <input type="text" id="search_out_city" class="editor-input">
+                                <label class="editor-label" for="search_out_city">Город: <span id="city_hint" aria-live="polite"></span></label>
+                                <input type="text" id="search_out_city" class="editor-input" oninput="checkCityName()">
                             </div>
                             <div>
                                 <label class="editor-label">Регион:</label>
@@ -281,6 +281,6 @@
     </main>
 
     <script src="/eel.js"></script>
-    <script src="script.js?v=5"></script>
+    <script src="script.js?v=11"></script>
 </body>
 </html>

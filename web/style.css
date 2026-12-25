@@ -347,7 +347,12 @@ label {
 
 .editor-input { margin-top: 0; }
 
-.warning-input {
+#city_hint {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.warning-input, .city-mismatch {
   background-color: var(--warning-bg);
   border-color: var(--warning-border);
   color: var(--warning-text);

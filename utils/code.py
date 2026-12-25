@@ -4,11 +4,16 @@ import sys
 import json
 import time
 import shutil
+import msvcrt
+from pathlib import Path
+from uuid import uuid4
 import zipfile
 import io
 import random
 import re
 import gspread
+from gevent import get_hub
+from google.auth.exceptions import TransportError
 import requests
 import ctypes
 import subprocess
@@ -28,6 +33,7 @@ BASE_DIR = os.path.dirname(UTILS_DIR)
 
 JSON_KEY = os.path.join(UTILS_DIR, "raskatka-adressov-591861b40918.json")
 GECKO_PATH = os.path.join(UTILS_DIR, "geckodriver.exe")
+PROFILE_ROOT = Path(BASE_DIR) / ".firefox-profiles"
 WEB_PATH = os.path.join(BASE_DIR, "web")
 VERSION_FILE = os.path.join(BASE_DIR, "version.json")
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/Miu-kontent/Raskatka/main/version.json"
@@ -35,6 +41,7 @@ GITHUB_ZIP_URL = "https://api.github.com/repos/Miu-kontent/Raskatka/zipball/main
 
 # Глобальные переменные для БД и браузера
 brow = None
+profile_lock = None
 sh = None
 worksheet_rolling = None
 worksheet_parser = None
@@ -116,22 +123,89 @@ def update_app():
         eel.addLog(f"❌ Ошибка обновления: {e}")
         return {"success": False, "message": str(e)}
 
-@eel.expose
-def restart_app():
-    """Чистый перезапуск приложения с очисткой процессов"""
-    global brow
-    
-    # 1. Запускаем новый независимый процесс приложения
-    subprocess.Popen([sys.executable] + sys.argv)
-    
-    # 2. Закрываем фоновый Firefox (Selenium), если он был открыт
-    if 'brow' in globals() and brow is not None:
+def cleanup_profiles():
+    """Удаляем только свои завершённые сеансы, без обхода системного Temp."""
+    try:
+        if not PROFILE_ROOT.is_dir() or PROFILE_ROOT.resolve() != PROFILE_ROOT:
+            return
+        markers = list(PROFILE_ROOT.glob("session-*.lock"))
+    except OSError:
+        return
+
+    for marker in markers:
+        if not re.fullmatch(r"session-[0-9a-f]{32}", marker.stem):
+            continue
+        folder = marker.with_suffix("")
         try:
-            brow.quit()
+            if folder.resolve() != folder or marker.resolve() != marker:
+                continue
+            with marker.open("r+b") as owner:
+                # Блокировка снимается Windows даже при аварийном завершении Python.
+                msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
+                if folder.is_dir():
+                    for profile in folder.glob("rust_mozprofile*"):
+                        if profile.resolve() != profile:
+                            raise OSError("Перенаправленный профиль")
+                        # Firefox может продолжать работу после завершения Python.
+                        try:
+                            with (profile / "parent.lock").open("r+b"):
+                                pass
+                        except FileNotFoundError:
+                            pass
+                    shutil.rmtree(folder)
+            marker.unlink()
+        except OSError:
+            # Занятые или недоступные каталоги проверим при следующем запуске.
+            continue
+
+
+def close_firefox():
+    global brow, profile_lock
+    driver, brow = brow, None
+    if driver is not None:
+        try:
+            driver.quit()
+        except Exception as error:
+            print(f"Не удалось завершить сеанс Firefox: {error}")
+    if profile_lock is not None:
+        profile_lock.close()
+        profile_lock = None
+    cleanup_profiles()
+
+
+def ensure_firefox():
+    global brow, profile_lock
+    if brow is not None:
+        try:
+            if brow.window_handles:
+                return
         except Exception:
             pass
-            
-    # 3. Жестко убиваем текущий процесс Python (сервер Eel)
+        close_firefox()
+
+    eel.updateStatus("Открытие браузера")
+    PROFILE_ROOT.mkdir(exist_ok=True)
+    if PROFILE_ROOT.resolve() != PROFILE_ROOT:
+        raise OSError("Папка профилей Firefox перенаправлена")
+    folder = PROFILE_ROOT / f"session-{uuid4().hex}"
+    try:
+        profile_lock = folder.with_suffix(".lock").open("xb")
+        msvcrt.locking(profile_lock.fileno(), msvcrt.LK_NBLCK, 1)
+        folder.mkdir()
+        env = dict(os.environ, TMP=str(folder), TEMP=str(folder))
+        service = Service(executable_path=GECKO_PATH, env=env)
+        brow = webdriver.Firefox(service=service)
+        eel.updateStatus("Открытие Яндекс Карт")
+        brow.get("https://yandex.ru/maps/?ll=0.000000%2C0.000000&z=10")
+    except Exception:
+        close_firefox()
+        raise
+
+
+@eel.expose
+def restart_app():
+    close_firefox()
+    subprocess.Popen([sys.executable] + sys.argv)
     os._exit(0)
 
 # --- ИНИЦИАЛИЗАЦИЯ И ПРОВЕРКИ ---
@@ -139,66 +213,71 @@ def restart_app():
 @eel.expose
 def run_initial_checks():
     """Асинхронная проверка API и подключение к таблицам при старте UI"""
-    global sh, worksheet_rolling, worksheet_parser
-
     # --- ШАГ 1: Проверка версии ---
     local_ver = get_local_version()
     remote_ver = check_remote_version()
 
     if remote_ver and parse_version(remote_ver) > parse_version(local_ver):
-        eel.addLog(f"⚠️ Доступна новая версия: {remote_ver}")
+        eel.addLog(f"⚠️ Доступна новая версия: {remote_ver}", True)
         return {"success": False, "new_version": remote_ver, "local_version": local_ver}
 
     if remote_ver:
-        eel.addLog(f"✅ Версия актуальна ({local_ver})")
+        eel.addLog(f"✅ Версия актуальна ({local_ver})", True)
     else:
-        eel.addLog("⚠️ Не удалось проверить версию на GitHub (продолжение работы)")
+        eel.addLog("⚠️ Не удалось проверить версию на GitHub (продолжение работы)", True)
 
-    # --- ШАГ 2: Проверка Google API ---
-    eel.addLog("🔌 Проверка Google API...")
+    return connect_google()
+
+
+def retry_delay(error):
+    if isinstance(error, gspread.exceptions.APIError):
+        code = error.response.status_code
+        if code == 429:
+            return 60
+        if code == 408 or code >= 500:
+            return 3
+    if isinstance(error, (requests.RequestException, TransportError)) or getattr(error, "retryable", False):
+        return 3
+    return None
+
+
+def open_sheets(log=None):
+    if log:
+        log("📊 Подключение к Google Таблице 'Раскатка адрессов'...")
+    with open(JSON_KEY, "r", encoding="utf-8-sig") as f:
+        client = gspread.service_account_from_dict(json.load(f))
+    client.set_timeout(10)
+    table = client.open("Раскатка адрессов")
+    if log:
+        log("✅ Подключено к таблице 'Раскатка адрессов'")
+        log("📄 Подключение к листу Rolling...")
+    rolling = table.worksheet("Rolling")
+    if log:
+        log("✅ Подключено к листу Rolling")
+        log("📄 Подключение к листу Parser...")
+    parser = table.worksheet("Parser")
+    if log:
+        log("✅ Подключено к листу Parser")
+    client.set_timeout(30)
+    return table, rolling, parser
+
+
+@eel.expose
+def connect_google():
+    global sh, worksheet_rolling, worksheet_parser
+
     try:
+        eel.addLog("🔌 Проверка подключения к Google...")
         resp = requests.get("https://www.googleapis.com/discovery/v1/apis/sheets/v4/rest", timeout=10)
         if resp.status_code != 200:
-            eel.addLog(f"❌ Google API вернул код {resp.status_code}")
-            if resp.status_code in (502, 503, 504):
-                eel.addLog("⚠️ Сервер Google временно недоступен. Рекомендуется проверить VPN и перезапустить приложение.")
-            return {"success": False, "message": f"Google API ошибка {resp.status_code}"}
+            return {"success": False, "retry": True}
         eel.addLog("✅ Google API доступен")
+        sh, worksheet_rolling, worksheet_parser = open_sheets(eel.addLog)
     except Exception as e:
-        eel.addLog(f"❌ Ошибка подключения к Google API: {e}")
-        eel.addLog("⚠️ Рекомендуется проверить VPN и перезапустить приложение.")
-        return {"success": False, "message": f"Ошибка API: {str(e)}"}
-
-    # --- ШАГ 3: Подключение к таблице ---
-    eel.addLog("📊 Подключение к Google Таблице 'Раскатка адрессов'...")
-    try:
-        with open(JSON_KEY, "r", encoding="utf-8-sig") as f:
-            credentials_data = json.load(f)
-        service_account = gspread.service_account_from_dict(credentials_data)
-        sh = service_account.open("Раскатка адрессов")
-        eel.addLog("✅ Подключено к таблице 'Раскатка адрессов'")
-    except Exception as e:
+        if retry_delay(e):
+            return {"success": False, "retry": True}
         eel.addLog(f"❌ Ошибка подключения к таблице: {e}")
-        eel.addLog("⚠️ Рекомендуется проверить VPN и перезапустить приложение.")
-        return {"success": False, "message": f"Ошибка таблицы: {str(e)}"}
-
-    # --- ШАГ 4: Подключение к листу Rolling ---
-    eel.addLog("📄 Подключение к листу Rolling...")
-    try:
-        worksheet_rolling = sh.worksheet("Rolling")
-        eel.addLog("✅ Подключено к листу Rolling")
-    except Exception as e:
-        eel.addLog(f"❌ Ошибка подключения к листу Rolling: {e}")
-        return {"success": False, "message": f"Ошибка Rolling: {str(e)}"}
-
-    # --- ШАГ 5: Подключение к листу Parser ---
-    eel.addLog("📄 Подключение к листу Parser...")
-    try:
-        worksheet_parser = sh.worksheet("Parser")
-        eel.addLog("✅ Подключено к листу Parser")
-    except Exception as e:
-        eel.addLog(f"❌ Ошибка подключения к листу Parser: {e}")
-        return {"success": False, "message": f"Ошибка Parser: {str(e)}"}
+        return {"success": False, "message": "Не удалось подключиться к таблице."}
 
     eel.addLog(f"Инициализация завершена. Все системы готовы к работе!")
     return {"success": True, "message": "Все системы готовы к работе!"}
@@ -341,6 +420,7 @@ REGIONAL_CAPITALS = {
 # регион в адресе, оставляя только административное деление. Ключ — полная строка в нижнем регистре.
 # Пополняется по мере обнаружения новых случаев.
 DISTRICT_REGIONS = {
+    "городской округ краснодар": "Краснодарский край",
     "запорожский район": "Запорожская область",
     "городской округ стаханов": "Луганская Народная Республика",
     "городской округ красный луч": "Луганская Народная Республика",
@@ -393,17 +473,8 @@ CITY_EXCEPTIONS = ("жилой район", "микрорайон", "промы�
 
 @eel.expose
 def process_search_iteration(city, region, search_type, custom_text):
-    global brow
     try:
-        _ = brow.window_handles
-    except Exception:
-        eel.updateStatus("Открытие браузера")
-        service = Service(executable_path=GECKO_PATH)
-        brow = webdriver.Firefox(service=service)
-        eel.updateStatus("Открытие яндекс карт")
-        brow.get("https://yandex.ru/maps/?ll=0.000000%2C0.000000&z=10")
-
-    try:
+        ensure_firefox()
         previous_url = brow.current_url
         focus_query = f"{city} {region}"
         safe_action(lambda: brow.execute_script("document.querySelector('input.input__control').click()"))
@@ -426,69 +497,87 @@ def process_search_iteration(city, region, search_type, custom_text):
     except Exception as e:
         eel.showTempStatusWithTimer(f"❌ Непредвиденная ошибка", 3)
 
+def transliterate_city(city):
+    text = translit(city, "ru", reversed=True).lower()
+    return text.replace(" ", "").replace("-", "").replace("'", "").replace("’", "")
+
+
+def parse_map_address(full_address_raw):
+    parts = [p.strip() for p in full_address_raw.split(',') if p.strip()]
+
+    street_part, shortcut_count = address_parser_form_func(parts[0])
+    has_address_warning = (shortcut_count > 1)
+
+    city_warning = False
+    type_warning = False
+    city_part_index = 2
+
+    if shortcut_count == 0:
+        city_part_index = 0
+        city_warning = True
+        type_warning = True
+        address_normalized = parts[1] if len(parts) > 1 else ""
+    else:
+        if len(parts) > 2 and any(re.search(exc, parts[2].lower()) for exc in CITY_EXCEPTIONS):
+            city_part_index = 3
+        address_normalized = f"{street_part}, {parts[1]}" if len(parts) > 1 else street_part
+
+    if city_part_index >= len(parts):
+        raise ValueError("В адресе нет населённого пункта")
+    city_part = parts[city_part_index]
+    type_match = re.search(r'^(пос[её]лок городского типа|рабочий пос[её]лок|городской пос[её]лок|город|пос[её]лок|деревня|село|станица|хутор|аул)\b\s*', city_part, re.IGNORECASE)
+    if type_match:
+        typeNP = type_match.group(1).strip().lower()
+        city = city_part[type_match.end():].strip()
+    else:
+        typeNP = "город"
+        city = city_part
+
+    if re.match(r'^\d{6}$', parts[-1]):
+        index = parts[-1]
+        region = parts[-2]
+    else:
+        index = ""
+        region = parts[-1]
+
+    region = normalize_region(region.strip())
+    region_clean = region
+    region_warning = False
+    region_resolved = True
+    if not any(marker in region_clean.lower() for marker in ["область", "край", "республика", "автономный округ"]):
+        region_resolved = False
+        if any(d in region_clean.lower() for d in ("район", "городской округ", "муниципальный округ", "городская община")):
+            if region_clean.lower() in DISTRICT_REGIONS:
+                region = DISTRICT_REGIONS[region_clean.lower()]
+                region_resolved = True
+        elif city and typeNP != "город" and region_clean.lower() in ("москва", "санкт-петербург"):
+            # Для вложенного населённого пункта город федерального значения задаёт только регион.
+            region = REGIONAL_CAPITALS[region_clean.lower()]
+            region_resolved = True
+        else:
+            city = region_clean
+            typeNP = "город"
+            if city.lower() in REGIONAL_CAPITALS:
+                region = REGIONAL_CAPITALS[city.lower()]
+                region_resolved = True
+        if not region_resolved:
+            region = region_by_index(index)
+            region_warning = not region
+
+    return {
+        "city": city, "city_warning": city_warning, "translit_city": transliterate_city(city),
+        "typeNP": typeNP, "type_warning": type_warning, "region": region,
+        "region_warning": region_warning,
+        "address": address_normalized, "address_warning": has_address_warning,
+        "full_address": full_address_raw, "index": index, "comm": "",
+    }
+
+
 @eel.expose
 def capture_map_data():
     try:
         address_element = brow.find_element(By.CLASS_NAME, "toponym-card-title-view__description")
-        full_address_raw  = address_element.text
-        parts = [p.strip() for p in full_address_raw.split(',') if p.strip()]
-
-        street_part, shortcut_count = address_parser_form_func(parts[0])
-        has_address_warning = (shortcut_count > 1)
-
-        city_warning = False
-        type_warning = False
-        city_part_index = 2
-
-        if shortcut_count == 0:
-            city_part_index = 0
-            city_warning = True
-            type_warning = True
-            address_normalized = parts[1] if len(parts) > 1 else ""
-        else:
-            if len(parts) > 2 and any(re.search(exc, parts[2].lower()) for exc in CITY_EXCEPTIONS):
-                city_part_index = 3
-            address_normalized = f"{street_part}, {parts[1]}" if len(parts) > 1 else street_part
-
-        city_part = parts[city_part_index]
-        type_match = re.search(r'^(пос[её]лок городского типа|рабочий пос[её]лок|город|пос[её]лок|деревня|село|станица|хутор|аул)\b\s*', city_part, re.IGNORECASE)
-        if type_match:
-            typeNP = type_match.group(1).strip().lower()
-            city = city_part[type_match.end():].strip()
-        else:
-            typeNP = "город"
-            city = city_part
-
-        if re.match(r'^\d{6}$', parts[-1]):
-            index = parts[-1]
-            region = parts[-2]
-        else:
-            index = ""
-            region = parts[-1]
-
-        region = normalize_region(region.strip())
-        region_clean = region
-        region_warning = False
-        region_resolved = True
-        if not any(marker in region_clean.lower() for marker in ["область", "край", "республика", "автономный округ"]):
-            region_resolved = False
-            if any(d in region_clean.lower() for d in ("район", "городской округ", "муниципальный округ", "городская община")):
-                if region_clean.lower() in DISTRICT_REGIONS:
-                    region = DISTRICT_REGIONS[region_clean.lower()]
-                    region_resolved = True
-            else:
-                city = region_clean
-                typeNP = "город"
-                if city.lower() in REGIONAL_CAPITALS:
-                    region = REGIONAL_CAPITALS[city.lower()]
-                    region_resolved = True
-            if not region_resolved:
-                region = region_by_index(index)
-                region_warning = not region
-
-        translit_city = translit(str(city), 'ru', reversed=True).lower()
-        translit_city = translit_city.replace(" ", "").replace("-", "").replace("'", "").replace("’", "")
-
+        data = parse_map_address(address_element.text)
         try:
             coords_el = brow.find_element(By.CLASS_NAME, "toponym-card-title-view__coords-badge")
             coords = coords_el.text.strip()
@@ -496,55 +585,91 @@ def capture_map_data():
             print(f"⚠️ Не удалось получить координаты из блока: {e}")
             coords = ""
 
-        return {
-            "city": city, "city_warning": city_warning, "translit_city": translit_city,
-            "typeNP": typeNP, "type_warning": type_warning, "region": region,
-            "region_warning": region_warning,
-            "address": address_normalized, "address_warning": has_address_warning,
-            "full_address": full_address_raw, "coords": coords, "index": index, "comm": "",
-        }
+        data["coords"] = coords
+        return data
     except Exception as e:
         eel.showTempStatusWithTimer(f"❌ Непредвиденная ошибка", 3)
         return None
 
+def read_sheet_rows(base, status):
+    """После обрыва читаем все выбранные листы заново, без частичных результатов."""
+    global sh, worksheet_rolling, worksheet_parser
+    pool = get_hub().threadpool
+    reconnect = worksheet_rolling is None or worksheet_parser is None
+    while True:
+        try:
+            if reconnect:
+                eel.updateStatus("Восстанавливаем подключение к Google")
+                sh, worksheet_rolling, worksheet_parser = pool.apply(open_sheets)
+            eel.updateStatus(status)
+            rows = []
+            if "rolling" in base:
+                rows.extend(pool.apply(worksheet_rolling.get_all_values))
+            if "parser" in base:
+                rows.extend(pool.apply(worksheet_parser.get_all_values))
+            return rows
+        except Exception as e:
+            delay = retry_delay(e)
+            if not delay:
+                raise
+            if delay == 60:
+                eel.updateStatus("Google ограничил частоту запросов. Повторим через минуту")
+            else:
+                eel.updateStatus("Нет связи с Google. Проверьте интернет или VPN. Повторим через 3 секунды")
+            eel.sleep(delay)
+            reconnect = True
+
+
 @eel.expose
 def save_captured_data(data):
-    try:
-        eel.updateStatus("Проверка данных")
-        if not data['address'] or not data['city']:
-            eel.showTempStatusWithTimer(f"❌ Ошибка: Город и Адрес обязательны", 3)
-            return "error"
-
-        existing_rows = []
-        if worksheet_rolling: existing_rows += worksheet_rolling.get_all_values()
-        if worksheet_parser: existing_rows += worksheet_parser.get_all_values()
-
-        for row in existing_rows:
-            if len(row) >= 5:
-                if (row[4].strip() == data['address'].strip()):
-                    eel.showTempStatusWithTimer(f"❌ Дубликат: {data['address'].strip()}", 3)
-                    return "Дубликат: Такие данные уже есть в таблице"
-
-        if data['comm'] == "":
-            data['comm'] = "---"
-
-        eel.updateStatus("Сохранение данных")
-
-        new_row = [
-            data['city'], data['translit_city'], data['typeNP'], data['region'],
-            data['address'], data['full_address'], data['coords'], data['index'], data['comm']
-        ]
-
-        if worksheet_parser: worksheet_parser.append_row(new_row)
-        eel.showTempStatusWithTimer("✅ Данные сохранены !", 3)
-        return "success"
-    except Exception as e:
-        eel.showTempStatusWithTimer(f"❌ Непредвиденная ошибка", 3)
+    address = data["address"].strip()
+    if not address or not data["city"].strip():
+        eel.showTempStatusWithTimer("❌ Город и адрес обязательны", 3)
         return "error"
+
+    try:
+        rows = read_sheet_rows("rolling and parser", "Проверка данных")
+    except Exception:
+        eel.updateStatus("❌ Не удалось проверить дубликаты. Проверьте доступ к обоим листам. Запись отменена.")
+        return "error"
+
+    if any(len(row) >= 5 and row[4].strip() == address for row in rows):
+        eel.showTempStatusWithTimer(f"❌ Дубликат: {address}", 3)
+        return "Дубликат: Такие данные уже есть в таблице"
+
+    new_row = [
+        data["city"], data["translit_city"], data["typeNP"], data["region"],
+        data["address"], data["full_address"], data["coords"], data["index"], data["comm"] or "---"
+    ]
+    eel.updateStatus("Сохранение данных")
+    try:
+        response = get_hub().threadpool.apply(worksheet_parser.append_row, (new_row,))
+        confirmed = response.get("updates", {}).get("updatedRows") == 1
+    except Exception as e:
+        if isinstance(e, (PermissionError, gspread.exceptions.APIError)) and not retry_delay(e):
+            eel.updateStatus("❌ Google отклонил запись. Проверьте права на изменение листа Parser.")
+            return "error"
+        confirmed = False
+
+    if confirmed:
+        eel.showTempStatusWithTimer("✅ Данные сохранены", 3)
+        return "success"
+
+    # Запрос мог выполниться до обрыва. Повторный append создал бы дубль.
+    try:
+        rows = read_sheet_rows("parser", "Проверяем, появилась ли запись в Parser")
+    except Exception:
+        eel.updateStatus("❌ Не удалось проверить запись. Проверьте лист Parser перед повторным сохранением.")
+        return "error"
+    if any(row[:len(new_row)] == new_row for row in rows):
+        eel.showTempStatusWithTimer("✅ Запись найдена в Parser", 3)
+        return "success"
+    eel.updateStatus("❌ Сохранение не подтверждено. Проверьте Parser перед повторной отправкой.")
+    return "error"
+
 
 @eel.expose
 def sbor_start_func(addresses, cities, regions):
-    global brow
     max_len = max(len(addresses), len(cities), len(regions))
     addresses += [""] * (max_len - len(addresses))
     cities += [""] * (max_len - len(cities))
@@ -552,13 +677,11 @@ def sbor_start_func(addresses, cities, regions):
 
     for i in range(max_len):
         try:
-            _ = brow.window_handles
+            ensure_firefox()
         except Exception:
-            eel.updateStatus("Открытие браузера")
-            service = Service(executable_path=GECKO_PATH)
-            brow = webdriver.Firefox(service=service)
-            eel.updateStatus("Открытие яндекс карт")
-            brow.get("https://yandex.ru/maps/?ll=0.000000%2C0.000000&z=10")
+            eel.updateStatus("❌ Не удалось открыть Firefox. Проверьте доступ к папке приложения.")
+            eel.enableSborButton()()
+            return
 
         addr = addresses[i].strip()
         city = cities[i].strip()
@@ -600,60 +723,18 @@ def sbor_start_func(addresses, cities, regions):
             address_element = WebDriverWait(brow, 5).until(
                 EC.presence_of_element_located((By.CLASS_NAME, "toponym-card-title-view__description"))
             )
-            parts = [p.strip() for p in address_element.text.split(',') if p.strip()]
-
-            if re.match(r'^\d{6}$', parts[-1]):
-                index_val = parts[-1]
-                region_val = parts[-2]
-            else:
-                index_val = "Ошибка"
-                region_val = parts[-1]
+            parsed = parse_map_address(address_element.text)
+            target_city = city or parsed["city"]
+            translit_val = transliterate_city(city) if city else parsed["translit_city"]
+            region_val = parsed["region"]
+            index_val = parsed["index"] or "Ошибка"
+            if not parsed["index"]:
                 error_msg = f"{i+1}: Индекс"
+            elif parsed["region_warning"]:
+                error_msg = f"{i+1}: Регион"
 
             coords_element = brow.find_element(By.CLASS_NAME, "toponym-card-title-view__coords-badge")
-            coords_val = coords_element.text
-
-            target_city = city
-            if not target_city and parts:
-                street_part, shortcut_count = address_parser_form_func(parts[0])
-                city_part_index = 2
-                if shortcut_count == 0:
-                    city_part_index = 0
-                else:
-                    if len(parts) > 2 and any(re.search(exc, parts[2].lower()) for exc in CITY_EXCEPTIONS):
-                        city_part_index = 3
-
-                if city_part_index < len(parts):
-                    city_part = parts[city_part_index]
-                else:
-                    city_part = parts[-1]
-
-                type_match = re.search(r'^(пос[её]лок городского типа|рабочий пос[её]лок|город|пос[её]лок|деревня|село|станица|хутор|аул)\b\s*', city_part, re.IGNORECASE)
-                if type_match:
-                    target_city = city_part[type_match.end():].strip()
-                else:
-                    target_city = city_part
-
-            region_clean = region_val.strip()
-            region_resolved = True
-            if not any(marker in region_clean.lower() for marker in ["область", "край", "республика", "автономный округ"]):
-                region_resolved = False
-                if any(d in region_clean.lower() for d in ("район", "городской округ", "муниципальный округ", "городская община")):
-                    if region_clean.lower() in DISTRICT_REGIONS:
-                        region_val = DISTRICT_REGIONS[region_clean.lower()]
-                        region_resolved = True
-                elif target_city.lower() in REGIONAL_CAPITALS:
-                    region_val = REGIONAL_CAPITALS[target_city.lower()]
-                    region_resolved = True
-                if not region_resolved:
-                    region_val = region_by_index(index_val)
-                    if not region_val and not error_msg:
-                        error_msg = f"{i+1}: Регион"
-
-            if target_city:
-                t_city = translit(str(target_city), 'ru', reversed=True).lower()
-                translit_val = t_city.replace(" ", "").replace("-", "").replace("'", "").replace("’", "")
-
+            coords_val = coords_element.text.strip()
         except Exception as e:
             index_val, coords_val, translit_val, region_val = "Ошибка", "Ошибка", "Ошибка", "Ошибка"
             error_msg = f"{i+1}: Ошибка".strip()
@@ -665,12 +746,12 @@ def sbor_start_func(addresses, cities, regions):
 
 @eel.expose
 def raskatka_start_func(cities, regions, comm, base):
-    eel.updateStatus("Загрузка данных из таблиц")
-    base_rows = []
-    if re.search("rolling", base) and worksheet_rolling:
-        base_rows += worksheet_rolling.get_all_values()
-    if re.search("parser", base) and worksheet_parser:
-        base_rows += worksheet_parser.get_all_values()
+    try:
+        base_rows = read_sheet_rows(base, "Загрузка данных из таблиц")
+    except Exception:
+        eel.updateStatus("❌ Не удалось загрузить адреса. Проверьте доступ к таблице и выбранным листам.")
+        eel.enableRaskatkaButton()()
+        return
 
     out_addresses, out_translits, out_regions, out_coords, out_indexes, out_errors = [], [], [], [], [], []
 
@@ -732,6 +813,9 @@ if __name__ == "__main__":
     if hwnd:
         user32.ShowWindow(hwnd, 0)
 
+    cleanup_profiles()
     eel.init(WEB_PATH)
-
-    eel.start("index.html", size=(1000, 1200), port=7000)
+    try:
+        eel.start("index.html", size=(1000, 1200), port=7000)
+    finally:
+        close_firefox()
